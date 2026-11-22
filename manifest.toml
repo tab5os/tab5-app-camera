@@ -1,0 +1,17 @@
+# M6: the Camera app. Live preview through the video plane, Space takes a JPEG
+# still (home:/pictures on the SD card, else data:/pictures), a list of the
+# last shots. `selfcheck` is the M6 hardware self-check for the camera row.
+id          = "com.tab5os.camera"
+name        = "Camera"
+version     = "1.0.0"
+entry       = "main.lua"
+memory_mb   = 2
+permissions = ["camera", "storage:pictures", "power.lock"]
+
+[[commands]]
+id    = "shot"
+title = "Take a photo"
+
+[[commands]]
+id    = "selfcheck"
+title = "Camera self-check"
