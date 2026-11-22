@@ -1,5 +1,6 @@
 -- Camera: live preview (the compositor's video plane, not a UI image), Space
--- takes a JPEG still, the left pane lists the last shots.
+-- takes a JPEG still, R starts/stops an H.264 recording (MP4, 720p30), the
+-- left pane lists the last shots and videos.
 local ui     = require "tb.ui"
 local camera = require "tb.camera"
 local timer  = require "tb.timer"
@@ -10,13 +11,18 @@ local power  = require "tb.power"
 local ID = "com.tab5os.camera"
 local PREVIEW = { x = 340, y = 0 }          -- right of the shots pane, to the window edge
 
-local s = ui.state{ shots = {}, status = "Opening the camera...", detail = "" }
+local s = ui.state{ shots = {}, status = "Opening the camera...", detail = "", rec = "" }
 local cam
 local shots = {}            -- newest first: { name, path, size }
 local folder                -- "home:/pictures" or "data:/pictures", chosen at the first shot
+local vfolder               -- "home:/videos" or "data:/videos", chosen at the first recording
 local busy = false
+local rec                   -- the recording in progress: { path, name, lock, t0 }
 
-local function kb(n) return string.format("%d KB", (n + 512) // 1024) end
+local function kb(n)
+  if n >= 10 * 1024 * 1024 then return string.format("%.1f MB", n / 1048576) end
+  return string.format("%d KB", (n + 512) // 1024)
+end
 
 local function refresh_list()
   local items = {}
@@ -30,14 +36,22 @@ end
 local function load_shots(dir)
   local ok, list = pcall(fs.list, dir)
   if not ok or not list then return end
-  shots = {}
   for _, e in ipairs(list) do
-    if not e.dir and e.name:match("%.jpg$") then
+    if not e.dir and (e.name:match("%.jpg$") or e.name:match("%.mp4$") or e.name:match("%.h264$")) then
       table.insert(shots, { name = e.name, path = dir .. "/" .. e.name, size = e.size })
     end
   end
-  table.sort(shots, function(a, b) return a.name > b.name end)
+  -- IMG_ and VID_ names carry the time: newest first, stills and videos mixed.
+  table.sort(shots, function(a, b) return a.name:sub(5) > b.name:sub(5) end)
   refresh_list()
+end
+
+local function pick_vfolder()
+  if vfolder then return vfolder end
+  local ok = pcall(fs.mkdir, "home:/videos")
+  vfolder = ok and "home:/videos" or "data:/videos"
+  if not ok then fs.mkdir(vfolder) end
+  return vfolder
 end
 
 local function pick_folder()
@@ -50,11 +64,32 @@ local function pick_folder()
   return folder
 end
 
+local function show_rec()
+  if not rec or not cam then s.rec = ""; return end
+  local ok, r = pcall(cam.record_status, cam)
+  if not ok then return end
+  if r.state ~= "recording" then
+    -- Stopped by itself (screen off, card full or removed, a write error):
+    -- the file is finished by the system all the same.
+    local name, vpath = rec.name, rec.path
+    rec_done()
+    if r.frames > 0 then
+      table.insert(shots, 1, { name = name, path = vpath, size = r.bytes })
+      refresh_list()
+    end
+    ui.toast("Recording stopped" .. (r.err and (": " .. r.err) or ""))
+    return
+  end
+  local t = math.floor(r.secs)
+  s.rec = string.format("● REC %d:%02d  %.1f Mbit/s  %.0f fps  %s", t // 60, t % 60, r.bitrate / 1e6, r.fps, kb(r.bytes))
+end
+
 local function show_status()
   if not cam then return end
   local ok, f = pcall(cam.frame, cam)
   if not ok then return end
   s.status = string.format("%.0f fps  ·  preview %.0f fps", f.fps, f.plane_fps)
+  show_rec()
 end
 
 local starting = false       -- an open is in flight (camera.open waits)
@@ -76,14 +111,56 @@ local function start()
   return true
 end
 
+local function rec_done()
+  if rec then
+    if rec.lock then power.unlock(rec.lock) end
+    rec = nil
+  end
+  s.rec = ""
+end
+
 local function stop()
   -- A start still waiting in camera.open (the launch's, when a command comes
   -- in right away) would grab the camera after this: let it finish first.
   while starting do timer.sleep(20) end
+  -- Closing stops a recording too; the file is still finished properly.
   if cam then cam:close(); cam = nil end
+  rec_done()
+end
+
+local function record_toggle()
+  if not cam or busy then return end
+  busy = true
+  if rec then
+    local r, err = cam:stop_record()
+    local name, vpath = rec.name, rec.path
+    rec_done()
+    busy = false
+    if not r then
+      ui.toast("Recording failed: " .. tostring(err))
+      return
+    end
+    table.insert(shots, 1, { name = name, path = vpath, size = r.bytes })
+    refresh_list()
+    s.detail = string.format("%s  %s  %d frames, %.1f s, %d dropped", name, kb(r.bytes), r.frames, r.secs, r.dropped)
+    ui.toast("Saved " .. name)
+    return
+  end
+  local dir = pick_vfolder()
+  local name = os.date("VID_%Y%m%d_%H%M%S") .. ".mp4"
+  local path = dir .. "/" .. name
+  local ok, err = cam:record(path)
+  busy = false
+  if not ok then
+    ui.toast("Can't record: " .. tostring(err))
+    return
+  end
+  rec = { path = path, name = name, lock = power.lock("screen") }
+  show_rec()
 end
 
 local function shoot()
+  if rec then ui.toast("Stop the recording to take a photo"); return end
   if not cam or busy then return end
   busy = true
   local dir = pick_folder()
@@ -111,8 +188,9 @@ local win = ui.window{
         on_select = function(_, i) local sh = shots[i]; if sh then s.detail = sh.path .. "  " .. kb(sh.size) end end },
       ui.row{
         ui.button{ "Photo", hint = "Space", on_press = shoot },
-        ui.button{ "Record", hint = "R", on_press = function() ui.toast("Recording isn't available yet") end },
+        ui.button{ "Record", hint = "R", on_press = function() record_toggle() end },
       },
+      ui.text{ s.bind.rec, style = "title" },
       ui.text{ s.bind.status, style = "small" },
       ui.text{ s.bind.detail, style = "small", wrap = true },
     },
@@ -120,7 +198,7 @@ local win = ui.window{
   },
 }
 win:on_key("Space", shoot)
-win:on_key("r", function() ui.toast("Recording isn't available yet") end)
+win:on_key("r", record_toggle)
 
 -- ---- self-check (M6 exit test for the camera row) -----------------------------------------
 
@@ -211,6 +289,62 @@ local function selfcheck()
   sc("internal_ram", imin >= 60 * 1024 and "PASS" or "FAIL",
      string.format("fast internal floor %d KB while capturing (needs 60)", imin // 1024))
 
+  -- 4. H.264 recording, 15 s to the SD card with the preview up: >= 25 fps
+  --    encoded, few frames dropped, the MP4 reads back (SPS/PPS, 1280x720,
+  --    every frame, plausible size), fast internal RAM >= 60 KB throughout,
+  --    the UI's band block lent while recording and back after.
+  local vok = pcall(fs.mkdir, "home:/videos")
+  if not vok then
+    sc("record", "SKIP", "needs the SD card (home:/videos)")
+  else
+    local vpath = "home:/videos/selfcheck.mp4"
+    local ok, err = cam:record(vpath)
+    if not ok then
+      sc("record", "FAIL", "record: " .. tostring(err))
+    else
+      local g0 = cam:frame()
+      local rmin = camera.info().internal_free
+      local t1 = timer.now()
+      local lent = cam:record_status().bands_lent
+      while timer.now() - t1 < 15000 do
+        timer.sleep(500)
+        local m = camera.info().internal_free
+        if m < rmin then rmin = m end
+      end
+      local g1 = cam:frame()
+      local psecs = (timer.now() - t1) / 1000
+      local r, e = cam:stop_record()
+      if not r then
+        sc("record", "FAIL", "stop: " .. tostring(e))
+      else
+        local efps = r.secs > 0 and r.frames / r.secs or 0
+        local few = math.max(3, r.offered // 100)
+        sc("record", (efps >= 25 and r.dropped <= few) and "PASS" or "FAIL",
+           string.format("%d frames in %.1f s = %.1f fps encoded, dropped %d of %d (ring %d, capture gaps %d), encode %.1f ms avg"
+                         .. " %.1f max, bitrate %.1f..%.1f Mbit/s, ring peak %d%%, card %d KB/s, preview %.1f fps",
+                         r.frames, r.secs, efps, r.dropped, r.offered, r.ring_drops, r.lost, r.enc_ms, r.enc_ms_max,
+                         r.bitrate_min / 1e6, r.target / 1e6, r.ring_peak, r.write_kbps,
+                         (g1.shown - g0.shown) / psecs))
+        local p = camera.probe(vpath)
+        local mbit = p.secs > 0 and p.size * 8 / p.secs / 1e6 or 0
+        local sane = mbit >= 0.25 * r.bitrate_min / 1e6 and mbit <= 1.6 * r.target / 1e6
+        local fok = p.ok and p.mp4 and p.sps >= 1 and p.pps >= 1 and p.width == 1280 and p.height == 720
+                    and p.frames == r.frames and p.first_idr and sane
+        sc("record_file", fok and "PASS" or "FAIL",
+           string.format("%s %s: %s, %dx%d, profile %d level %d, SPS %d PPS %d, %d frames (%d IDR), %.1f s,"
+                         .. " %.2f Mbit/s", vpath, kb(p.size), p.ok and "valid MP4" or ("bad: " .. tostring(p.why)),
+                         p.width, p.height, p.profile, p.level, p.sps, p.pps, p.frames, p.sync, p.secs, mbit))
+        timer.sleep(300)                    -- the block goes back on the UI task
+        local back = not cam:record_status().bands_lent
+        sc("record_ram", (rmin >= 60 * 1024 and lent and back) and "PASS" or "FAIL",
+           string.format("fast internal floor %d KB while recording (needs 60), encoder used %d KB of the lent"
+                         .. " band block, block lent=%s back=%s", rmin // 1024, r.arena_used // 1024,
+                         tostring(lent), tostring(back)))
+      end
+      pcall(fs.remove, vpath)
+    end
+  end
+
   -- 4. Close: the claim and the buffers go with it.
   local before = camera.info().psram_free
   cam:close(); cam = nil
@@ -229,12 +363,14 @@ end
 
 function on_command(id)
   if id == "selfcheck" then selfcheck()
-  elseif id == "shot" then shoot() end
+  elseif id == "shot" then shoot()
+  elseif id == "record" then record_toggle() end
 end
 
 function on_suspend() stop() end
 function on_resume() if not cam then start() end end
 
 if pcall(fs.list, "data:/pictures") then load_shots("data:/pictures") end
+if pcall(fs.list, "data:/videos") then load_shots("data:/videos") end
 start()
 timer.every(1000, show_status)
