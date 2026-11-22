@@ -57,8 +57,14 @@ local function show_status()
   s.status = string.format("%.0f fps  ·  preview %.0f fps", f.fps, f.plane_fps)
 end
 
+local starting = false       -- an open is in flight (camera.open waits)
+
 local function start()
-  local c, err = camera.open{ res = "720p" }
+  if cam or starting then return true end
+  starting = true
+  local ok, c, err = pcall(camera.open, { res = "720p" })
+  starting = false
+  if not ok then err, c = c, nil end
   if not c then
     s.status = err == "busy" and "Another app is using the camera" or ("Camera: " .. tostring(err))
     return false
@@ -71,6 +77,9 @@ local function start()
 end
 
 local function stop()
+  -- A start still waiting in camera.open (the launch's, when a command comes
+  -- in right away) would grab the camera after this: let it finish first.
+  while starting do timer.sleep(20) end
   if cam then cam:close(); cam = nil end
 end
 
