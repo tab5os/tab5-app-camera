@@ -21,17 +21,21 @@ local busy = false
 local rec
 local rec_btn, shot_list
 
-local TIMERS   = { 0, 3, 10 }
-local BITRATES = { 3000000, 6000000, 10000000 }
+local TIMERS    = { 0, 3, 10 }
+local BITRATES  = { 3000000, 6000000, 10000000 }
+local STILL_RES = { "720p", "1600x900", "1600x1200" }
 local self_timer_s = kv.get("timer", 0)
 local bitrate      = kv.get("bitrate", 6000000)
+local still_res    = kv.get("still_res", "720p")
+local rec_audio    = kv.get("rec_audio", false)
 local hflip        = kv.get("hflip", false)
 local vflip        = kv.get("vflip", false)
 
 local function update_opts()
-  s.opts = string.format("Timer:%s · %.0fM%s%s",
+  s.opts = string.format("%s · %.0fM%s · T:%s%s%s",
+    still_res, bitrate / 1e6, rec_audio and "+Mic" or "",
     self_timer_s > 0 and (self_timer_s .. "s") or "off",
-    bitrate / 1e6, hflip and " · HFlip" or "", vflip and " · VFlip" or "")
+    hflip and " · HFlip" or "", vflip and " · VFlip" or "")
 end
 
 local function kb(n)
@@ -106,7 +110,8 @@ local function show_rec()
     return
   end
   local t = math.floor(r.secs)
-  s.rec = string.format("● REC %d:%02d  %.1f Mbit/s  %.0f fps  %s", t // 60, t % 60, r.bitrate / 1e6, r.fps, kb(r.bytes))
+  s.rec = string.format("● REC%s %d:%02d  %.1f Mbit/s  %.0f fps  %s",
+    rec.audio and "+MIC" or "", t // 60, t % 60, r.bitrate / 1e6, r.fps, kb(r.bytes))
 end
 
 local function show_status()
@@ -169,13 +174,13 @@ local function record_toggle()
   local dir = pick_vfolder()
   local name = os.date("VID_%Y%m%d_%H%M%S") .. ".mp4"
   local path = dir .. "/" .. name
-  local ok, err = cam:record(path, { bitrate = bitrate })
+  local ok, err = cam:record(path, { bitrate = bitrate, audio = rec_audio })
   busy = false
   if not ok then
     ui.toast("Can't record: " .. tostring(err))
     return
   end
-  rec = { path = path, name = name, lock = power.lock("screen") }
+  rec = { path = path, name = name, audio = rec_audio, lock = power.lock("screen") }
   if rec_btn then rec_btn:set_text("Stop") end
   show_rec()
 end
@@ -188,7 +193,7 @@ local function shoot_now()
   local name = os.date("IMG_%Y%m%d_%H%M%S") .. ".jpg"
   local path = dir .. "/" .. name
   local t0 = timer.now()
-  local n, err = cam:still(path)
+  local n, err = cam:still(path, still_res ~= "720p" and { res = still_res } or nil)
   busy = false
   if not n then
     ui.toast("Photo failed: " .. tostring(err))
@@ -221,8 +226,9 @@ local function inspect_shot(i)
   if sh.name:match("%.mp4$") or sh.name:match("%.h264$") then
     local ok, p = pcall(camera.probe, sh.path)
     if ok and p and p.ok then
-      body = body .. string.format("\nVideo: %dx%d · %.1f s · %d frames (%d IDR)",
-        p.width, p.height, p.secs, p.frames, p.sync)
+      body = body .. string.format("\nVideo: %dx%d · %.1f s · %d frames (%d IDR)%s",
+        p.width, p.height, p.secs, p.frames, p.sync,
+        p.has_audio and (" · Audio " .. kb(p.audio_bytes or 0)) or "")
     end
   end
   local c = ui.dialog(sh.name, body, { "Close", "Delete" })
@@ -278,6 +284,14 @@ end }
 win:command{ id = "bitrate", title = "Cycle video bitrate (3 / 6 / 10 Mbps)", keys = "b", fn = function()
   for i, v in ipairs(BITRATES) do if v == bitrate then bitrate = BITRATES[i % #BITRATES + 1]; break end end
   kv.set("bitrate", bitrate); update_opts()
+end }
+win:command{ id = "res", title = "Cycle photo resolution (720p / 1600x900 / 1600x1200)", keys = "s", fn = function()
+  for i, v in ipairs(STILL_RES) do if v == still_res then still_res = STILL_RES[i % #STILL_RES + 1]; break end end
+  kv.set("still_res", still_res); update_opts(); ui.toast("Photo resolution: " .. still_res, 1200)
+end }
+win:command{ id = "mic", title = "Toggle microphone audio in MP4 recordings", keys = "a", fn = function()
+  rec_audio = not rec_audio; kv.set("rec_audio", rec_audio); update_opts()
+  ui.toast(rec_audio and "Video audio: On (16 kHz PCM)" or "Video audio: Off", 1200)
 end }
 win:command{ id = "hflip", title = "Toggle horizontal mirror", keys = "h", fn = function()
   hflip = not hflip; kv.set("hflip", hflip); update_opts(); reopen()
