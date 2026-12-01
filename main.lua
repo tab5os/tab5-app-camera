@@ -1,6 +1,8 @@
--- Camera (v2): live preview via compositor video plane, JPEG stills with
+-- Camera (v2.1): live preview via compositor video plane, JPEG stills with
 -- optional self-timer, H.264 MP4 recording with selectable bitrate, H/V flip,
--- shot metadata inspection & deletion, and full M6 camera self-check.
+-- shot details, view / show in Files, and the full M6 camera self-check.
+-- Wide windows keep the shots in a sidebar beside the preview; narrow panes
+-- show the preview with one row of controls under it.
 local ui     = require "tb.ui"
 local camera = require "tb.camera"
 local timer  = require "tb.timer"
@@ -8,18 +10,21 @@ local fs     = require "tb.fs"
 local kv     = require "tb.kv"
 local media  = require "tb.media"
 local power  = require "tb.power"
+local apps   = require "tb.apps"
 
 local ID = "com.tab5os.camera"
-local PREVIEW = { x = 340, y = 0 }
+local PREVIEW = { x = 340, y = 0 }      -- set by the layout (content px)
+local PAD = 12                          -- the window's content inset
 
-local s = ui.state{ shots = {}, status = "Opening the camera...", detail = "", rec = "", opts = "" }
+local s = ui.state{ shots = {}, status = "Opening the camera…", detail = "", rec = "", opts = "", line = "" }
 local cam
 local shots = {}
 local folder
 local vfolder
 local busy = false
 local rec
-local rec_btn, shot_list
+local rec_btn, rec_btn2, shot_list, win
+local mode
 
 local TIMERS    = { 0, 3, 10 }
 local BITRATES  = { 3000000, 6000000, 10000000 }
@@ -32,24 +37,49 @@ local hflip        = kv.get("hflip", false)
 local vflip        = kv.get("vflip", false)
 
 local function update_opts()
-  s.opts = string.format("%s · %.0fM%s · T:%s%s%s",
-    still_res, bitrate / 1e6, rec_audio and "+Mic" or "",
-    self_timer_s > 0 and (self_timer_s .. "s") or "off",
-    hflip and " · HFlip" or "", vflip and " · VFlip" or "")
+  s.opts = string.format("%s · %.0f Mbit/s%s · timer %s%s%s",
+    still_res, bitrate / 1e6, rec_audio and " + mic" or "",
+    self_timer_s > 0 and (self_timer_s .. " s") or "off",
+    hflip and " · mirrored" or "", vflip and " · flipped" or "")
 end
 
+-- The one line under the preview in a narrow pane: recording, timer, or status.
+local function update_line()
+  s.line = s.rec ~= "" and s.rec or s.status
+end
+
+local function set_status(t) s.status = t; update_line() end
+local function set_rec(t) s.rec = t; update_line(); if win then win:find("rectext"):hide(t == "") end end
+
 local function kb(n)
-  if n >= 10 * 1024 * 1024 then return string.format("%.1f MB", n / 1048576) end
+  n = n or 0
+  if n >= 1000 * 1024 then return string.format("%.1f MB", n / 1048576) end
+  if n < 1024 then return string.format("%d B", n) end
   return string.format("%d KB", (n + 512) // 1024)
 end
+
+local MON = { "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" }
+
+-- "Photo 22:08:22" today, "Video 28 Nov 09:00" before; other names as they are.
+local function shot_label(name, bare)
+  local kind, y, mo, d, hh, mi, ss = name:match("^(%u%u%u)_(%d%d%d%d)(%d%d)(%d%d)_(%d%d)(%d%d)(%d%d)%.")
+  if not kind then return name end
+  local what = bare and "" or (kind == "IMG" and "Photo " or "Video ")
+  if y .. mo .. d == os.date("%Y%m%d") then return string.format("%s%s:%s:%s", what, hh, mi, ss) end
+  return string.format("%s%d %s %s:%s", what, tonumber(d), MON[tonumber(mo)] or mo, hh, mi)
+end
+
+local function is_photo(sh) return sh.name:lower():match("%.jpe?g$") ~= nil end
 
 local function refresh_list()
   local items = {}
   for i, sh in ipairs(shots) do
-    items[i] = sh.name .. "\t" .. kb(sh.size)
+    local ext = (sh.name:match("%.(%w+)$") or ""):upper()
+    items[i] = shot_label(sh.name, true) .. "\t" .. ext .. " " .. kb(sh.size)
     if i >= 50 then break end
   end
   s.shots = items
+  if win then win:find("empty"):hide(#shots > 0) end
 end
 
 local function load_shots(dir)
@@ -58,7 +88,8 @@ local function load_shots(dir)
   local seen = {}
   for _, sh in ipairs(shots) do seen[sh.path] = true end
   for _, e in ipairs(list) do
-    if not e.dir and (e.name:match("%.jpg$") or e.name:match("%.mp4$") or e.name:match("%.h264$")) then
+    if not e.dir and (e.name:match("%.jpg$") or e.name:match("%.mp4$") or e.name:match("%.h264$"))
+       and not e.name:match("^selfcheck") then
       local p = dir .. "/" .. e.name
       if not seen[p] then
         seen[p] = true
@@ -67,13 +98,13 @@ local function load_shots(dir)
     end
   end
   table.sort(shots, function(a, b) return a.name:sub(5) > b.name:sub(5) end)
-  refresh_list()
 end
 
 local function pick_vfolder()
   if vfolder then return vfolder end
   local ok = pcall(fs.mkdir, "home:/videos")
   vfolder = ok and "home:/videos" or "data:/videos"
+  if ok then kv.set("home_videos", true) end
   if not ok then fs.mkdir(vfolder) end
   return vfolder
 end
@@ -82,6 +113,7 @@ local function pick_folder()
   if folder then return folder end
   local ok = pcall(fs.mkdir, "home:/pictures")
   folder = ok and "home:/pictures" or "data:/pictures"
+  if ok then kv.set("home_pictures", true) end
   if not ok then fs.mkdir(folder) end
   return folder
 end
@@ -91,12 +123,12 @@ local function rec_done()
     if rec.lock then power.unlock(rec.lock) end
     rec = nil
   end
-  s.rec = ""
-  if rec_btn then rec_btn:set_text("Record") end
+  set_rec("")
+  if rec_btn then rec_btn:set_text("Record video"); rec_btn2:set_text("Record") end
 end
 
 local function show_rec()
-  if not rec or not cam then s.rec = ""; return end
+  if not rec or not cam then set_rec(""); return end
   local ok, r = pcall(cam.record_status, cam)
   if not ok then return end
   if r.state ~= "recording" then
@@ -110,19 +142,25 @@ local function show_rec()
     return
   end
   local t = math.floor(r.secs)
-  s.rec = string.format("● REC%s %d:%02d  %.1f Mbit/s  %.0f fps  %s",
-    rec.audio and "+MIC" or "", t // 60, t % 60, r.bitrate / 1e6, r.fps, kb(r.bytes))
+  set_rec(string.format("REC%s %d:%02d · %s", rec.audio and " + mic" or "", t // 60, t % 60, kb(r.bytes)))
+  s.detail = string.format("%.1f Mbit/s · %.0f fps", r.bitrate / 1e6, r.fps)
 end
 
 local function show_status()
   if not cam then return end
   local ok, f = pcall(cam.frame, cam)
   if not ok then return end
-  s.status = string.format("%.0f fps  ·  preview %.0f fps", f.fps, f.plane_fps)
+  set_status(string.format("Live · %.0f fps", f.plane_fps > 0 and f.plane_fps or f.fps))
   show_rec()
 end
 
 local starting = false
+
+local function place_preview()
+  if not cam then return end
+  local ok, x, y = pcall(cam.preview, cam, PREVIEW)
+  if not ok or not x then s.detail = "Preview: " .. tostring(ok and y or x) end
+end
 
 local function start()
   if cam or starting then return true end
@@ -131,12 +169,11 @@ local function start()
   starting = false
   if not ok then err, c = c, nil end
   if not c then
-    s.status = err == "busy" and "Another app is using the camera" or ("Camera: " .. tostring(err))
+    set_status(err == "busy" and "Another app is using the camera" or ("Camera: " .. tostring(err)))
     return false
   end
   cam = c
-  local x, y = cam:preview(PREVIEW)
-  if not x then s.detail = tostring(y) end
+  place_preview()
   show_status()
   return true
 end
@@ -167,8 +204,9 @@ local function record_toggle()
     end
     table.insert(shots, 1, { name = name, path = vpath, size = r.bytes })
     refresh_list()
-    s.detail = string.format("%s  %s  %d frames, %.1f s, %d dropped", name, kb(r.bytes), r.frames, r.secs, r.dropped)
-    ui.toast("Saved " .. name)
+    if shot_list then shot_list:select(1) end
+    s.detail = string.format("Saved %s · %s", shot_label(name):lower(), kb(r.bytes))
+    ui.toast("Saved video · F shows it in Files", 2500)
     return
   end
   local dir = pick_vfolder()
@@ -181,7 +219,7 @@ local function record_toggle()
     return
   end
   rec = { path = path, name = name, audio = rec_audio, lock = power.lock("screen") }
-  if rec_btn then rec_btn:set_text("Stop") end
+  if rec_btn then rec_btn:set_text("Stop recording"); rec_btn2:set_text("Stop") end
   show_rec()
 end
 
@@ -201,8 +239,9 @@ local function shoot_now()
   end
   table.insert(shots, 1, { name = name, path = path, size = n })
   refresh_list()
-  s.detail = string.format("%s  %s  (%d ms)", name, kb(n), timer.now() - t0)
-  ui.toast("Saved " .. name)
+  if shot_list then shot_list:select(1) end
+  s.detail = string.format("Saved %s · %s", shot_label(name):lower(), kb(n))
+  ui.toast("Saved photo · O views it, F shows it in Files", 2500)
 end
 
 local function shoot()
@@ -210,19 +249,63 @@ local function shoot()
   if not cam or busy then return end
   if self_timer_s > 0 then
     for k = self_timer_s, 1, -1 do
-      s.rec = string.format("Timer: %d…", k)
+      set_rec(string.format("Photo in %d…", k))
       timer.sleep(1000)
-      if not cam or rec then s.rec = ""; return end
+      if not cam or rec then set_rec(""); return end
     end
-    s.rec = ""
+    set_rec("")
   end
   shoot_now()
+end
+
+-- ---- handing shots to other apps (tb.apps.open) ------------------------------------------
+
+local function open_failed(err, sh)
+  if err == "cancelled" then return end
+  if tostring(err):match("^no app opens") then
+    ui.toast(is_photo(sh) and "No photo viewer is installed yet" or "No video player is installed yet", 2500)
+  else
+    ui.toast("Can't open " .. sh.name .. ": " .. tostring(err), 2500)
+  end
+end
+
+local function view_shot(sh)
+  if not sh then ui.toast("No photos yet. Press Space to take one.", 2000); return end
+  local ok, err = apps.open(sh.path)
+  if not ok then open_failed(err, sh) end
+end
+
+local function show_in_files(sh)
+  if not sh then ui.toast("No photos or videos yet", 2000); return end
+  local ok, err = apps.open(sh.path, "com.tab5os.files")
+  -- A Files without file handlers still opens the folder.
+  if not ok and err ~= "cancelled" then ok, err = apps.open(sh.path:match("^(.*)/[^/]+$"), "com.tab5os.files") end
+  if not ok and err ~= "cancelled" then ui.toast("Can't show it in Files: " .. tostring(err), 2500) end
+end
+
+local function last_photo()
+  for _, sh in ipairs(shots) do if is_photo(sh) then return sh end end
+end
+
+-- The highlighted shot in the sidebar, or the newest one.
+local function current_shot()
+  local i = mode == "wide" and shot_list and shot_list:selected()
+  return (i and shots[i]) or shots[1]
+end
+
+local function delete_shot(i)
+  local sh = shots[i]
+  if not sh then return end
+  pcall(fs.remove, sh.path)
+  table.remove(shots, i)
+  refresh_list()
+  s.detail = "Deleted " .. shot_label(sh.name)
 end
 
 local function inspect_shot(i)
   local sh = shots[i]
   if not sh then return end
-  local body = string.format("Path: %s\nSize: %s (%d bytes)", sh.path, kb(sh.size), sh.size)
+  local body = string.format("%s\n%s (%d bytes)", sh.path, kb(sh.size), sh.size)
   if sh.name:match("%.mp4$") or sh.name:match("%.h264$") then
     local ok, p = pcall(camera.probe, sh.path)
     if ok and p and p.ok then
@@ -231,72 +314,100 @@ local function inspect_shot(i)
         p.has_audio and (" · Audio " .. kb(p.audio_bytes or 0)) or "")
     end
   end
-  local c = ui.dialog(sh.name, body, { "Close", "Delete" })
-  if c == 2 then
-    pcall(fs.remove, sh.path)
-    table.remove(shots, i)
-    refresh_list()
-    s.detail = "Deleted " .. sh.name
+  local c = ui.dialog(shot_label(sh.name), body,
+                      { is_photo(sh) and "View" or "Play", "Show in Files", "Delete", "Close" })
+  if c == 1 then view_shot(sh)
+  elseif c == 2 then show_in_files(sh)
+  elseif c == 3 then
+    if ui.confirm("Delete " .. shot_label(sh.name) .. "?", sh.path .. " is deleted for good.") then delete_shot(i) end
   end
 end
 
 local function delete_selected()
-  local i = shot_list and shot_list:selected()
-  local sh = i and shots[i]
+  local i = mode == "wide" and shot_list and shot_list:selected() or 1
+  local sh = shots[i]
   if not sh then return end
-  if ui.confirm("Delete " .. sh.name .. "?", "Delete " .. sh.path .. "?") then
-    pcall(fs.remove, sh.path)
-    table.remove(shots, i)
-    refresh_list()
-    s.detail = "Deleted " .. sh.name
-  end
+  if ui.confirm("Delete " .. shot_label(sh.name) .. "?", sh.path .. " is deleted for good.") then delete_shot(i) end
 end
 
-local win = ui.window{
+-- Wide (>= 1000 px): shots and controls in a sidebar, the preview beside it.
+-- Compact (a split pane, an overlay): the preview fills the window above one
+-- row of controls.
+local CTRL_H = 92
+local function layout(w_, w, h)
+  local cw, ch = w - 2 * PAD, h - 2 * PAD
+  local m = w >= 1000 and "wide" or "compact"
+  if m == "wide" then
+    PREVIEW = { x = math.floor(w * 0.28) + 8, y = 0 }
+  else
+    PREVIEW = { x = 0, y = 0, w = cw, h = math.max(90, ch - CTRL_H) }
+  end
+  if m ~= mode then
+    mode = m
+    win:find("split").left:hide(m ~= "wide")
+    win:find("bottom"):hide(m == "wide")
+  end
+  place_preview()
+end
+
+win = ui.window{
   title = "Camera",
-  ui.split{ ratio = 0.26,
+  on_resize = layout,
+  ui.split{ id = "split", ratio = 0.28,
     ui.column{ grow = 1,
-      ui.text{ "Shots", style = "title" },
-      ui.list{ id = "shots", items = s.bind.shots, grow = 1,
-        on_select = function(_, i) local sh = shots[i]; if sh then s.detail = sh.path .. "  " .. kb(sh.size) end end,
+      ui.text{ id = "empty", "No photos yet. Press Space to take one.", style = "dim", wrap = true },
+      ui.list{ id = "shots", items = s.bind.shots, grow = 1, focus = true,
+        on_select = function(_, i) local sh = shots[i]; if sh then s.detail = sh.path .. " · " .. kb(sh.size) end end,
         on_activate = function(_, i) inspect_shot(i) end },
-      ui.row{
-        ui.button{ "Photo", hint = "Space", on_press = shoot },
-        ui.button{ id = "recbtn", "Record", hint = "R", on_press = function() record_toggle() end },
-      },
-      ui.text{ s.bind.opts, style = "small" },
-      ui.text{ s.bind.rec, style = "title" },
+      ui.button{ "Take photo", hint = "Space", width = 100, on_press = shoot },
+      ui.button{ id = "recbtn", "Record video", hint = "R", width = 100, on_press = function() record_toggle() end },
+      ui.text{ id = "rectext", s.bind.rec, style = "title", hidden = true },
+      ui.text{ s.bind.opts, style = "small", wrap = true },
       ui.text{ s.bind.status, style = "small" },
       ui.text{ s.bind.detail, style = "small", wrap = true },
     },
-    ui.column{},
+    ui.column{ grow = 1,
+      ui.column{ grow = 1 },            -- the preview sits here
+      ui.column{ id = "bottom", hidden = true,
+        ui.row{
+          ui.button{ "Photo", on_press = shoot },          -- Space (no hint: fits a 33% pane)
+          ui.button{ id = "recbtn2", "Record", hint = "R", on_press = function() record_toggle() end },
+        },
+        ui.text{ s.bind.line, style = "small" },
+      },
+    },
   },
 }
 rec_btn = win:find("recbtn")
+rec_btn2 = win:find("recbtn2")
 shot_list = win:find("shots")
 
 win:command{ id = "photo", title = "Take photo", keys = "Space", fn = shoot }
 win:command{ id = "rec", title = "Start / stop recording", keys = "r", fn = record_toggle }
-win:command{ id = "timer", title = "Cycle self-timer (off / 3s / 10s)", keys = "t", fn = function()
+win:command{ id = "view", title = "View last photo", keys = "o", fn = function() view_shot(last_photo()) end }
+win:command{ id = "files", title = "Show in Files", keys = "f", fn = function() show_in_files(current_shot()) end }
+win:command{ id = "timer", title = "Self-timer: off / 3 s / 10 s", keys = "t", fn = function()
   for i, v in ipairs(TIMERS) do if v == self_timer_s then self_timer_s = TIMERS[i % #TIMERS + 1]; break end end
   kv.set("timer", self_timer_s); update_opts()
+  ui.toast(self_timer_s > 0 and ("Self-timer: " .. self_timer_s .. " s") or "Self-timer off", 1200)
 end }
-win:command{ id = "bitrate", title = "Cycle video bitrate (3 / 6 / 10 Mbps)", keys = "b", fn = function()
+win:command{ id = "bitrate", title = "Video bitrate: 3 / 6 / 10 Mbit/s", keys = "b", fn = function()
   for i, v in ipairs(BITRATES) do if v == bitrate then bitrate = BITRATES[i % #BITRATES + 1]; break end end
   kv.set("bitrate", bitrate); update_opts()
+  ui.toast(string.format("Video bitrate: %.0f Mbit/s", bitrate / 1e6), 1200)
 end }
-win:command{ id = "res", title = "Cycle photo resolution (720p / 1600x900 / 1600x1200)", keys = "s", fn = function()
+win:command{ id = "res", title = "Photo size: 720p / 1600x900 / 1600x1200", keys = "s", fn = function()
   for i, v in ipairs(STILL_RES) do if v == still_res then still_res = STILL_RES[i % #STILL_RES + 1]; break end end
-  kv.set("still_res", still_res); update_opts(); ui.toast("Photo resolution: " .. still_res, 1200)
+  kv.set("still_res", still_res); update_opts(); ui.toast("Photo size: " .. still_res, 1200)
 end }
-win:command{ id = "mic", title = "Toggle microphone audio in MP4 recordings", keys = "a", fn = function()
+win:command{ id = "mic", title = "Record sound with video on / off", keys = "a", fn = function()
   rec_audio = not rec_audio; kv.set("rec_audio", rec_audio); update_opts()
-  ui.toast(rec_audio and "Video audio: On (16 kHz PCM)" or "Video audio: Off", 1200)
+  ui.toast(rec_audio and "Video sound on (16 kHz)" or "Video sound off", 1200)
 end }
-win:command{ id = "hflip", title = "Toggle horizontal mirror", keys = "h", fn = function()
+win:command{ id = "hflip", title = "Mirror the picture", keys = "h", fn = function()
   hflip = not hflip; kv.set("hflip", hflip); update_opts(); reopen()
 end }
-win:command{ id = "vflip", title = "Toggle vertical flip", keys = "v", fn = function()
+win:command{ id = "vflip", title = "Flip the picture upside down", keys = "v", fn = function()
   vflip = not vflip; kv.set("vflip", vflip); update_opts(); reopen()
 end }
 win:command{ id = "del", title = "Delete selected shot", keys = "d", fn = delete_selected }
@@ -462,7 +573,16 @@ function on_suspend() stop() end
 function on_resume() if not cam then start() end end
 
 update_opts()
-load_shots("data:/pictures")
-load_shots("data:/videos")
-start()
+update_line()
+-- The window first; then the camera and the list of earlier shots.
+timer.after(0, function()
+  start()
+  -- The SD card folders only once the app has saved there (listing them
+  -- earlier would ask for a storage permission before the first shot).
+  if kv.get("home_pictures", false) then load_shots("home:/pictures") end
+  if kv.get("home_videos", false) then load_shots("home:/videos") end
+  load_shots("data:/pictures")
+  load_shots("data:/videos")
+  refresh_list()
+end)
 timer.every(1000, show_status)

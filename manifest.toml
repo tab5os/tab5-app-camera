@@ -1,10 +1,12 @@
 # M6: the Camera app. Live preview through the video plane, Space takes a JPEG
 # still (home:/pictures on the SD card, else data:/pictures), a list of the
-# last shots. R records H.264 (home:/videos, MP4). `selfcheck` is the M6
+# last shots (O views the last photo, F shows a shot in Files). R records
+# H.264 (home:/videos, MP4). `selfcheck` is the M6
 # hardware self-check for the camera row.
 id          = "com.tab5os.camera"
 name        = "Camera"
-version     = "1.1.0"
+version     = "1.2.0"
+api         = 2                       # uses API level 2 (on_resize, file handlers, list empty text)
 entry       = "main.lua"
 memory_mb   = 2
 permissions = ["camera", "storage:pictures", "storage:videos", "power.lock"]
