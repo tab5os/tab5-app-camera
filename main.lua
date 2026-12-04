@@ -124,7 +124,7 @@ local function rec_done()
     rec = nil
   end
   set_rec("")
-  if rec_btn then rec_btn:set_text("Record video"); rec_btn2:set_text("Record") end
+  if rec_btn then rec_btn:set_text(ui.icon.video .. "  Record"); rec_btn2:set_text(ui.icon.video) end
 end
 
 local function show_rec()
@@ -206,7 +206,7 @@ local function record_toggle()
     refresh_list()
     if shot_list then shot_list:select(1) end
     s.detail = string.format("Saved %s · %s", shot_label(name):lower(), kb(r.bytes))
-    ui.toast("Saved video · F shows it in Files", 2500)
+    ui.toast("Video saved", 2000)
     return
   end
   local dir = pick_vfolder()
@@ -219,7 +219,7 @@ local function record_toggle()
     return
   end
   rec = { path = path, name = name, audio = rec_audio, lock = power.lock("screen") }
-  if rec_btn then rec_btn:set_text("Stop recording"); rec_btn2:set_text("Stop") end
+  if rec_btn then rec_btn:set_text(ui.icon.stop .. "  Stop"); rec_btn2:set_text(ui.icon.stop) end
   show_rec()
 end
 
@@ -270,7 +270,7 @@ local function open_failed(err, sh)
 end
 
 local function view_shot(sh)
-  if not sh then ui.toast("No photos yet. Press Space to take one.", 2000); return end
+  if not sh then ui.toast("No photos yet", 1500); return end
   local ok, err = apps.open(sh.path)
   if not ok then open_failed(err, sh) end
 end
@@ -355,12 +355,12 @@ win = ui.window{
   on_resize = layout,
   ui.split{ id = "split", ratio = 0.28,
     ui.column{ grow = 1,
-      ui.text{ id = "empty", "No photos yet. Press Space to take one.", style = "dim", wrap = true },
+      ui.text{ id = "empty", "No photos", style = "dim", wrap = true },
       ui.list{ id = "shots", items = s.bind.shots, grow = 1, focus = true,
         on_select = function(_, i) local sh = shots[i]; if sh then s.detail = sh.path .. " · " .. kb(sh.size) end end,
         on_activate = function(_, i) inspect_shot(i) end },
-      ui.button{ "Take photo", hint = "Space", width = 100, on_press = shoot },
-      ui.button{ id = "recbtn", "Record video", hint = "R", width = 100, on_press = function() record_toggle() end },
+      ui.button{ ui.icon.camera .. "  Photo", hint = "Space", width = 100, on_press = shoot },
+      ui.button{ id = "recbtn", ui.icon.video .. "  Record", hint = "R", width = 100, on_press = function() record_toggle() end },
       ui.text{ id = "rectext", s.bind.rec, style = "title", hidden = true },
       ui.text{ s.bind.opts, style = "small", wrap = true },
       ui.text{ s.bind.status, style = "small" },
@@ -370,8 +370,8 @@ win = ui.window{
       ui.column{ grow = 1 },            -- the preview sits here
       ui.column{ id = "bottom", hidden = true,
         ui.row{
-          ui.button{ "Photo", on_press = shoot },          -- Space (no hint: fits a 33% pane)
-          ui.button{ id = "recbtn2", "Record", hint = "R", on_press = function() record_toggle() end },
+          ui.button{ ui.icon.camera, on_press = shoot },          -- Space (no hint: fits a 33% pane)
+          ui.button{ id = "recbtn2", ui.icon.video, hint = "R", on_press = function() record_toggle() end },
         },
         ui.text{ s.bind.line, style = "small" },
       },
@@ -414,14 +414,14 @@ win:command{ id = "del", title = "Delete selected shot", keys = "d", fn = delete
 
 -- ---- self-check (M6 exit test for the camera row) -----------------------------------------
 
-local failed
+local selfcheck_lib = require "tb.selfcheck"
+local cur_sc
 local function sc(step, verdict, detail)
-  if verdict == "FAIL" then failed = true end
-  print(string.format("SELFCHECK %s %s %s %s", ID, step, verdict, detail or ""))
+  cur_sc:verdict(step, verdict, detail)
 end
 
 local function selfcheck()
-  failed = false
+  cur_sc = selfcheck_lib.new(ID)
   local lock = power.lock("screen")
   stop()
 
@@ -448,7 +448,7 @@ local function selfcheck()
   local c, e = camera.open{}
   if not c then
     sc("capture_fps", "FAIL", "open: " .. tostring(e))
-    print(string.format("SELFCHECK %s DONE FAIL", ID))
+    cur_sc:done()
     power.unlock(lock)
     return
   end
@@ -558,7 +558,7 @@ local function selfcheck()
                    tostring(media.in_use("camera")), after.buffer_bytes, freed // 1024))
 
   sc("gallery_fps", "SKIP", "needs the console scrolltest: run tools/hil/camera_check.py")
-  print(string.format("SELFCHECK %s DONE %s", ID, failed and "FAIL" or "PASS"))
+  cur_sc:done()
   power.unlock(lock)
   start()
 end
